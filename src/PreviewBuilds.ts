@@ -1,7 +1,13 @@
 import * as vscode from "vscode";
-import { ModelBuilder, type BuildRequest, type BuildResult } from "./ModelBuilder";
+import { ModelBuilder, configuredSwiftPath, type BuildRequest, type BuildResult } from "./ModelBuilder";
 import { PreviewEditorProvider } from "./PreviewEditorProvider";
 import { SwiftPackage } from "./SwiftPackage";
+
+/** A previewed model file, and how to build it again. */
+interface PreviewedModel {
+    file: string;
+    request: BuildRequest;
+}
 
 /**
  * Connects builds to the previews that show them: opens what a build wrote, and rebuilds the models
@@ -79,10 +85,10 @@ export class PreviewBuilds implements vscode.Disposable {
     }
 
     /**
-     * Rebuilds the model files, a build per package. Models previewed without being built here are
-     * found by where they were written, or else the whole package is built.
+     * Rebuilds the model files, a build per executable. Models previewed without being built here are
+     * found by where they were written and the Swift files just saved, or else the whole package is built.
      */
-    private async rebuild(modelFiles: string[]) {
+    private async rebuild(modelFiles: string[], savedFiles: string[] = []) {
         const byPackage = new Map<string, { swiftPackage: SwiftPackage; files: string[] }>();
         for (const file of modelFiles) {
             const swiftPackage = await SwiftPackage.containing(file);
@@ -93,13 +99,47 @@ export class PreviewBuilds implements vscode.Disposable {
         }
 
         await Promise.all([...byPackage.values()].map(async ({ swiftPackage, files }) => {
-            const requests = files.map((file) => this.source(file, swiftPackage));
-            // One model of unknown name means building them all
-            const filterNames = requests.some((request) => !request.filterNames?.length)
-                ? undefined
-                : [...new Set(requests.flatMap((request) => request.filterNames!))];
-            await this.build({ file: requests[0].file, filterNames }, files);
+            for (const file of files) this.previews.setStatus(file, "building");
+            const models = await Promise.all(files.map(async (file) =>
+                ({ file, request: await this.rebuildRequest(file, swiftPackage, savedFiles) })));
+            const groups = await this.groupByExecutable(models, swiftPackage);
+            await Promise.all(groups.map((group) => this.rebuildTogether(group)));
         }));
+    }
+
+    /** Rebuilds models that the same executable builds, by running it once. */
+    private async rebuildTogether(models: PreviewedModel[]) {
+        const requests = models.map(({ request }) => request);
+        // One model of unknown name means building them all
+        const filterNames = requests.some((request) => !request.filterNames?.length)
+            ? undefined
+            : [...new Set(requests.flatMap((request) => request.filterNames!))];
+        await this.build({ file: requests[0].file, filterNames }, models.map(({ file }) => file));
+    }
+
+    /** The models in a group per executable. Those whose executable can't be told are a group of their own. */
+    private async groupByExecutable(models: PreviewedModel[], swiftPackage: SwiftPackage): Promise<PreviewedModel[][]> {
+        const groups = new Map<string | undefined, PreviewedModel[]>();
+        const executables = await Promise.all(models.map(({ request: { file } }) =>
+            swiftPackage.executableProduct(file.fsPath, configuredSwiftPath(file)).catch(() => undefined)));
+        models.forEach((model, index) => {
+            const executable = executables[index];
+            groups.set(executable, [...groups.get(executable) ?? [], model]);
+        });
+        return [...groups.values()];
+    }
+
+    /** How to rebuild a model file: by the executable of a saved file, if that declares it, or else the way it was last built. */
+    private async rebuildRequest(file: string, swiftPackage: SwiftPackage, savedFiles: string[]): Promise<BuildRequest> {
+        const request = this.source(file, swiftPackage);
+        for (const savedFile of savedFiles) {
+            const uri = vscode.Uri.file(savedFile);
+            const declaresModel = await swiftPackage
+                .isInExecutableDeclaring(file, savedFile, configuredSwiftPath(uri))
+                .catch(() => false);
+            if (declaresModel) return { ...request, file: uri };
+        }
+        return request;
     }
 
     /** How a model file was built, or else how it would be, judging by where it was written. */
@@ -139,7 +179,7 @@ export class PreviewBuilds implements vscode.Disposable {
         }
         const previewed = this.previews.openModelFiles.filter((file) =>
             [...packages.values()].some((swiftPackage) => swiftPackage.contains(file)));
-        if (previewed.length) await this.rebuild(previewed);
+        if (previewed.length) await this.rebuild(previewed, saved);
     }
 
     dispose() {

@@ -16,12 +16,17 @@ export type BuildPhase = "building" | "generating";
 export type BuildResult =
     | { outcome: "succeeded"; written: string[] }
     | { outcome: "failed" }
-    /** Stopped for a newer build of the same package. */
+    /** Stopped for a newer build by the same executable. */
     | { outcome: "replaced" };
+
+/** The `swift` command to use for the file, from the settings. */
+export function configuredSwiftPath(file: vscode.Uri): string {
+    return vscode.workspace.getConfiguration("cadova", file).get<string>("swiftPath", "swift");
+}
 
 /** Builds models by running the package's executable, and reports the files it wrote. */
 export class ModelBuilder implements vscode.Disposable {
-    // One build per package at a time; starting another stops the one before
+    // One build per executable at a time; starting another stops the one before
     private readonly running = new Map<string, ChildProcess>();
     // Saving before a build shouldn't count as the user saving, which can start a build of its own
     private savingDepth = 0;
@@ -35,7 +40,7 @@ export class ModelBuilder implements vscode.Disposable {
     /** Builds the request, telling `onPhase` when it moves from compiling to generating. */
     async build(request: BuildRequest, onPhase?: (phase: BuildPhase) => void): Promise<BuildResult> {
         const configuration = vscode.workspace.getConfiguration("cadova", request.file);
-        const swiftPath = configuration.get<string>("swiftPath", "swift");
+        const swiftPath = configuredSwiftPath(request.file);
         const buildConfiguration = configuration.get<string>("buildConfiguration", "debug");
         const label = request.filterNames?.join(", ") ?? path.basename(request.file.fsPath);
 
@@ -59,21 +64,23 @@ export class ModelBuilder implements vscode.Disposable {
             }
             const args = ["run", "-c", buildConfiguration, product];
             for (const name of request.filterNames ?? []) args.push("--model", name);
-            return this.run(swiftPath, args, swiftPackage.root, label, onPhase);
+            return this.run(swiftPath, args, swiftPackage.root, product, label, onPhase);
         });
     }
 
     private run(
-        swiftPath: string, args: string[], root: string, label: string, onPhase?: (phase: BuildPhase) => void,
+        swiftPath: string, args: string[], root: string, product: string, label: string,
+        onPhase?: (phase: BuildPhase) => void,
     ): Promise<BuildResult> {
-        this.running.get(root)?.kill();
+        const executable = path.join(root, product);
+        this.running.get(executable)?.kill();
         this.output.appendLine(`\n> ${swiftPath} ${args.join(" ")}    (in ${root})`);
 
         const child = spawn(swiftPath, args, {
             cwd: root,
             env: { CADOVA_LOG_LEVEL: "info", ...process.env },
         });
-        this.running.set(root, child);
+        this.running.set(executable, child);
 
         const written: string[] = [];
         let generating = false;
@@ -108,8 +115,8 @@ export class ModelBuilder implements vscode.Disposable {
                 resolve({ outcome: "failed" });
             });
             child.on("close", (code, signal) => {
-                const replaced = this.running.get(root) !== child;
-                if (!replaced) this.running.delete(root);
+                const replaced = this.running.get(executable) !== child;
+                if (!replaced) this.running.delete(executable);
                 if (replaced) {
                     resolve({ outcome: "replaced" });
                 } else if (code !== 0 || signal) {
